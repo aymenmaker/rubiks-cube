@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rubik's Cube</title>
+  <link rel="stylesheet" href="style.css" />
+
+  <!-- Load Three.js from a CDN, so no install or build step is needed -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div class="topbar">
+    <h1>Rubik's Cube</h1>
+    <div class="stats">
+      <div class="stat"><div class="label">Time</div><div class="value" id="timer">0.00</div></div>
+      <div class="stat"><div class="label">Moves</div><div class="value" id="moves">0</div></div>
+    </div>
+  </div>
+
+  <div class="bottombar">
+    <div class="history" id="history"></div>
+    <div class="buttons">
+      <button class="primary" id="btn-scramble">Scramble</button>
+      <button id="btn-undo">Undo</button>
+      <button id="btn-reset">Reset</button>
+    </div>
+    <div class="help">
+      Drag a sticker to turn a layer · Drag the background to look around ·
+      Keys: U D L R F B M E S (Shift = counter-clockwise) · Ctrl+Z = undo
+    </div>
+  </div>
+
+  <div class="overlay" id="win">
+    <div class="card">
+      <h2>Solved! 🎉</h2>
+      <p id="win-text"></p>
+      <button class="primary" id="btn-again">Play again</button>
+    </div>
+  </div>
+
+  <!-- The game code lives inline so you can open this file directly (double-click) -->
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+    // =====================================================================
+    // 1. Scene, camera, lights
+    // =====================================================================
+    const canvas = document.getElementById('scene');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+    camera.position.set(5.5, 4.5, 7);
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x444466, 1.6));
+    const sun = new THREE.DirectionalLight(0xffffff, 1.8);
+    sun.position.set(5, 10, 7);
+    scene.add(sun);
+
+    function resize() {
+      const w = window.innerWidth, h = window.innerHeight;
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // =====================================================================
+    // 2. Building the cube
+    // =====================================================================
+    // Standard colour scheme: white top, green front, red right.
+    const FACE_COLORS = {
+      '+x': 0xb71234, // R  red
+      '-x': 0xff5800, // L  orange
+      '+y': 0xffffff, // U  white
+      '-y': 0xffd500, // D  yellow
+      '+z': 0x009b48, // F  green
+      '-z': 0x0046ad, // B  blue
+    };
+    const AXES = ['x', 'y', 'z'];
+
+    const cubeRoot = new THREE.Group();   // holds all 26 pieces ("cubies")
+    const pivot = new THREE.Object3D();   // temporary parent used to spin one layer
+    scene.add(cubeRoot);
+    cubeRoot.add(pivot);
+
+    let cubies = [];
+    let stickers = [];
+
+    const bodyGeo = new RoundedBoxGeometry(0.96, 0.96, 0.96, 3, 0.1);
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.6 });
+    const stickerGeo = roundedSquare(0.82, 0.12);
+    const stickerMats = {};
+    for (const [key, color] of Object.entries(FACE_COLORS)) {
+      stickerMats[key] = new THREE.MeshStandardMaterial({ color, roughness: 0.35 });
+    }
+
+    function roundedSquare(size, r) {
+      const s = size / 2;
+      const shape = new THREE.Shape();
+      shape.moveTo(-s + r, -s);
+      shape.lineTo(s - r, -s);  shape.quadraticCurveTo(s, -s, s, -s + r);
+      shape.lineTo(s, s - r);   shape.quadraticCurveTo(s, s, s - r, s);
+      shape.lineTo(-s + r, s);  shape.quadraticCurveTo(-s, s, -s, s - r);
+      shape.lineTo(-s, -s + r); shape.quadraticCurveTo(-s, -s, -s + r, -s);
+      return new THREE.ShapeGeometry(shape);
+    }
+
+    function buildCube() {
+      for (const c of cubies) cubeRoot.remove(c);
+      pivot.rotation.set(0, 0, 0);
+      cubies = [];
+      stickers = [];
+
+      for (let x = -1; x <= 1; x++)
+      for (let y = -1; y <= 1; y++)
+      for (let z = -1; z <= 1; z++) {
+        if (x === 0 && y === 0 && z === 0) continue; // hidden centre
+
+        const cubie = new THREE.Group();
+        cubie.add(new THREE.Mesh(bodyGeo, bodyMat));
+
+        // A sticker on every face that points outward.
+        const pos = { x, y, z };
+        for (const axis of AXES) {
+          if (pos[axis] === 0) continue;
+          const key = (pos[axis] > 0 ? '+' : '-') + axis;
+          const normal = new THREE.Vector3();
+          normal[axis] = pos[axis];
+
+          const sticker = new THREE.Mesh(stickerGeo, stickerMats[key]);
+          sticker.position.copy(normal).multiplyScalar(0.485);
+          sticker.lookAt(normal.clone().multiplyScalar(2)); // point it outward
+          sticker.userData.color = key;
+          cubie.add(sticker);
+          stickers.push(sticker);
+        }
+
+        cubie.position.set(x, y, z);
+        cubeRoot.add(cubie);
+        cubies.push(cubie);
+      }
+    }
+
+    // =====================================================================
+    // 3. Moves and animation
+    // =====================================================================
+    // A move = { axis: 'x'|'y'|'z', layer: -1|0|1, dir: +1|-1 }
+    // dir is the sign of the rotation angle (right-hand rule around the axis).
+    const BASE_MOVES = {
+      R: { axis: 'x', layer:  1, dir: -1 },
+      L: { axis: 'x', layer: -1, dir:  1 },
+      M: { axis: 'x', layer:  0, dir:  1 },
+      U: { axis: 'y', layer:  1, dir: -1 },
+      D: { axis: 'y', layer: -1, dir:  1 },
+      E: { axis: 'y', layer:  0, dir:  1 },
+      F: { axis: 'z', layer:  1, dir: -1 },
+      B: { axis: 'z', layer: -1, dir:  1 },
+      S: { axis: 'z', layer:  0, dir: -1 },
+    };
+
+    function moveName(m) {
+      for (const [name, b] of Object.entries(BASE_MOVES)) {
+        if (b.axis === m.axis && b.layer === m.layer) {
+          return b.dir === m.dir ? name : name + "'";
+        }
+      }
+    }
+
+    const queue = [];
+    let current = null;
+
+    function enqueue(move) { queue.push(move); }
+
+    function startMove(move, now) {
+      pivot.rotation.set(0, 0, 0);
+      pivot.updateMatrixWorld();
+      move.cubies = cubies.filter(c => Math.round(c.position[move.axis]) === move.layer);
+      for (const c of move.cubies) pivot.attach(c);
+      move.start = now;
+      current = move;
+    }
+
+    function finishMove() {
+      const move = current;
+      pivot.rotation[move.axis] = move.dir * Math.PI / 2;
+      pivot.updateMatrixWorld(true);
+      for (const c of move.cubies) {
+        cubeRoot.attach(c);
+        snap(c);
+      }
+      pivot.rotation.set(0, 0, 0);
+      current = null;
+      onMoveDone(move);
+    }
+
+    // Remove tiny floating-point errors so pieces stay perfectly aligned.
+    function snap(c) {
+      c.position.set(Math.round(c.position.x), Math.round(c.position.y), Math.round(c.position.z));
+      const m = new THREE.Matrix4().makeRotationFromQuaternion(c.quaternion);
+      for (let i = 0; i < 16; i++) m.elements[i] = Math.round(m.elements[i]);
+      c.quaternion.setFromRotationMatrix(m);
+    }
+
+    function updateAnimation(now) {
+      if (!current && queue.length) startMove(queue.shift(), now);
+      if (!current) return;
+      const t = Math.min(1, (now - current.start) / current.duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      pivot.rotation[current.axis] = current.dir * (Math.PI / 2) * eased;
+      if (t >= 1) finishMove();
+    }
+
+    // =====================================================================
+    // 4. Game state: timer, move counter, history, solved check
+    // =====================================================================
+    const ui = {
+      timer: document.getElementById('timer'),
+      moves: document.getElementById('moves'),
+      history: document.getElementById('history'),
+      win: document.getElementById('win'),
+      winText: document.getElementById('win-text'),
+    };
+
+    let state = 'idle';       // idle | scrambling | ready | running
+    let scrambleLeft = 0;
+    let moveCount = 0;
+    let history = [];
+    let startTime = 0;
+    let elapsed = 0;
+
+    function userMove(base) {
+      if (state === 'scrambling') return;
+      enqueue({ ...base, duration: 160, kind: 'user' });
+    }
+
+    function onMoveDone(move) {
+      if (move.kind === 'scramble') {
+        scrambleLeft--;
+        if (scrambleLeft === 0) state = 'ready';
+        return;
+      }
+
+      if (move.kind === 'user') {
+        history.push(move);
+        moveCount++;
+        if (state === 'ready') { state = 'running'; startTime = performance.now(); }
+      } else if (move.kind === 'undo') {
+        moveCount++; // an undo still counts as a turn of the cube
+      }
+
+      updateHud();
+      if (state === 'running' && isSolved()) win();
+    }
+
+    function isSolved() {
+      cubeRoot.updateMatrixWorld(true);
+      const seen = {};
+      const n = new THREE.Vector3();
+      for (const s of stickers) {
+        n.set(0, 0, 1).transformDirection(s.matrixWorld);
+        const axis = AXES.reduce((a, b) => Math.abs(n[a]) > Math.abs(n[b]) ? a : b);
+        const side = (n[axis] > 0 ? '+' : '-') + axis;
+        if (seen[side] === undefined) seen[side] = s.userData.color;
+        else if (seen[side] !== s.userData.color) return false;
+      }
+      return true;
+    }
+
+    function win() {
+      state = 'idle';
+      elapsed = performance.now() - startTime;
+      updateHud();
+      ui.winText.textContent = `Time ${formatTime(elapsed)} · ${moveCount} moves`;
+      ui.win.classList.add('show');
+    }
+
+    function formatTime(ms) {
+      const s = ms / 1000;
+      const m = Math.floor(s / 60);
+      return m > 0 ? `${m}:${(s % 60).toFixed(2).padStart(5, '0')}` : s.toFixed(2);
+    }
+
+    function updateHud() {
+      ui.moves.textContent = moveCount;
+      ui.history.textContent = history.slice(-24).map(moveName).join(' ');
+    }
+
+    function scramble() {
+      reset();
+      state = 'scrambling';
+      const faces = ['R', 'L', 'U', 'D', 'F', 'B'];
+      let lastAxis = null;
+      scrambleLeft = 20;
+      for (let i = 0; i < 20; i++) {
+        let face;
+        do { face = faces[Math.floor(Math.random() * 6)]; }
+        while (BASE_MOVES[face].axis === lastAxis);
+        lastAxis = BASE_MOVES[face].axis;
+        const b = BASE_MOVES[face];
+        const turns = Math.random() < 0.5 ? 1 : -1;
+        enqueue({ ...b, dir: b.dir * turns, duration: 70, kind: 'scramble' });
+      }
+    }
+
+    function undo() {
+      if (state === 'scrambling' || !history.length) return;
+      const last = history.pop();
+      enqueue({ axis: last.axis, layer: last.layer, dir: -last.dir, duration: 160, kind: 'undo' });
+    }
+
+    function reset() {
+      queue.length = 0;
+      current = null;
+      buildCube();
+      state = 'idle';
+      moveCount = 0;
+      history = [];
+      elapsed = 0;
+      ui.win.classList.remove('show');
+      updateHud();
+    }
+
+    // =====================================================================
+    // 5. Input: drag stickers with the mouse / finger
+    // =====================================================================
+    // Registered BEFORE OrbitControls so we can switch the camera off
+    // when the drag starts on the cube.
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    let drag = null;
+
+    canvas.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (state === 'scrambling') return;
+
+      pointer.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+      raycaster.setFromCamera(pointer, camera);
+      const hit = raycaster.intersectObjects(cubies, true)[0];
+      if (!hit) return; // missed the cube -> let the camera orbit
+
+      controls.enabled = false;
+      const cubie = hit.object.parent;
+      if (cubie.parent === pivot) return; // this layer is mid-turn, ignore
+
+      // Which side of the cube did we grab? Snap the normal to the nearest axis.
+      const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+      const axis = AXES.reduce((a, b) => Math.abs(n[a]) > Math.abs(n[b]) ? a : b);
+      const normal = new THREE.Vector3();
+      normal[axis] = Math.sign(n[axis]);
+
+      drag = { x: e.clientX, y: e.clientY, point: hit.point.clone(), normal, cubie, done: false };
+    });
+
+    canvas.addEventListener('pointermove', e => {
+      if (!drag || drag.done) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 12) return;
+
+      // Of the two directions along the grabbed face, find the one whose
+      // on-screen direction best matches the mouse movement.
+      const a = toScreen(drag.point);
+      let best = null;
+      for (const axis of AXES) {
+        if (drag.normal[axis] !== 0) continue;
+        const t = new THREE.Vector3(); t[axis] = 1;
+        const b = toScreen(drag.point.clone().add(t));
+        const sx = b.x - a.x, sy = b.y - a.y;
+        const dot = (sx * dx + sy * dy) / (Math.hypot(sx, sy) * len);
+        if (!best || Math.abs(dot) > Math.abs(best.dot)) best = { t, dot };
+      }
+      const dragDir = best.t.multiplyScalar(Math.sign(best.dot));
+
+      // Rotating around (normal × dragDir) moves the grabbed sticker along dragDir.
+      const r = new THREE.Vector3().crossVectors(drag.normal, dragDir);
+      const axis = AXES.find(k => r[k] !== 0);
+      const world = drag.cubie.getWorldPosition(new THREE.Vector3());
+      userMove({ axis, layer: Math.round(world[axis]), dir: Math.sign(r[axis]) });
+      drag.done = true;
+    });
+
+    function endDrag() { drag = null; controls.enabled = true; }
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
+
+    function toScreen(v) {
+      const p = v.clone().project(camera);
+      return { x: (p.x + 1) / 2 * innerWidth, y: (1 - p.y) / 2 * innerHeight };
+    }
+
+    const controls = new OrbitControls(camera, canvas);
+    controls.enablePan = false;
+    controls.enableDamping = true;
+    controls.minDistance = 6;
+    controls.maxDistance = 16;
+
+    // Keyboard
+    window.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const base = BASE_MOVES[e.key.toUpperCase()];
+      if (!base) return;
+      userMove({ ...base, dir: e.shiftKey ? -base.dir : base.dir });
+    });
+
+    // Buttons
+    document.getElementById('btn-scramble').onclick = scramble;
+    document.getElementById('btn-undo').onclick = undo;
+    document.getElementById('btn-reset').onclick = reset;
+    document.getElementById('btn-again').onclick = scramble;
+
+    // =====================================================================
+    // 6. Main loop
+    // =====================================================================
+    buildCube();
+    updateHud();
+
+    renderer.setAnimationLoop(now => {
+      updateAnimation(now);
+      if (state === 'running') elapsed = now - startTime;
+      ui.timer.textContent = formatTime(elapsed);
+      controls.update();
+      renderer.render(scene, camera);
+    });
+  </script>
+</body>
+</html>
